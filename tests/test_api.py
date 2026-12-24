@@ -1,5 +1,3 @@
-"""Каждый тест получает собственную БД. Цены синтетические, без сетевых запросов."""
-
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from secrets import token_hex
@@ -24,8 +22,7 @@ def bars(tmp_path_factory):
     dates = pd.date_range("2024-01-01", periods=22 * 7 + 1, tz="UTC")
     frames = []
     for i, ticker in enumerate(["AAA", "BBB", "CCC", "DDD"]):
-        # Сигнал momentum у CCC и DDD выше. За последние две недели
-        # их средние доходности составят 10% и 0%, у 1/N — 2,5% и 0%.
+        # Momentum выбирает CCC и DDD. Доходности по неделям — 10% и 0%.
         opens = np.full(len(dates), 100.0)
         opens[-8] = [90, 100, 105, 115][i]
         opens[-1] = opens[-8] * [1, 1, 0.98, 1.02][i]
@@ -241,7 +238,7 @@ def test_training_excludes_future_returns(client):
 
     market = client.app.state.market
     dates = market.features.index.unique("date")
-    # Последнее наблюдение перед тестом тоже ещё не размечено на момент сигнала.
+    # Доходность недели перед тестом ещё неизвестна в момент сигнала.
     changed = market.returns.copy()
     future = changed.index.get_level_values("date") >= dates[-3]
     changed.loc[future] = np.arange(future.sum()) * 0.1

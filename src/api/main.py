@@ -35,7 +35,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @api.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
-        # Если не хватает поля, стандартная ошибка может содержать всё тело с паролем.
+        # Поле input в ошибке валидации может содержать пароль.
         details = [
             {key: error[key] for key in ("type", "loc", "msg")}
             for error in exc.errors()

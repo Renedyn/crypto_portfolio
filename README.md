@@ -22,13 +22,13 @@
 
 План может уточняться по ходу работы.
 
-## Чекпоинт 4. API экспериментов
+## Чекпоинт 4. API бэктестов
 
-Сервис воспроизводит расчёт из [ML.ipynb](ML.ipynb) на данных Binance. Можно менять стратегию, число недель и издержки. Результат включает годовой Шарп, доходность, максимальную просадку и средний оборот. Для сравнения сервис считает те же метрики для равных весов на том же интервале. Каждую неделю он сохраняет состав портфеля, чистую доходность и стоимость вложенных в начале 100 USDT.
+Сервис сравнивает Ridge, KNN и momentum с равновзвешенным портфелем по методике [ML.ipynb](ML.ipynb). В образ входят [дневные свечи Binance](data/processed/binance_ohlcv.parquet). Ridge и KNN обучаются при запросе на данных до начала эксперимента. Скачивать веса не нужно.
 
 ### Запуск
 
-Из корня проекта в Bash или Zsh выполните команды ниже. Нужны Docker с Compose v2 или новее и Python 3 для генерации настроек и чтения JSON в примерах.
+Для запуска из корня проекта нужны Python 3 и Docker Compose.
 
 ```bash
 python3 scripts/init_env.py
@@ -36,43 +36,28 @@ docker compose up --build -d --wait
 curl -fsS http://127.0.0.1:8000/info
 ```
 
-Скрипт один раз создаёт локальный `.env` по [.env.example](.env.example). Он генерирует три независимых секрета для API, JWT и PostgreSQL. Если файл уже есть, скрипт его не меняет. В таком случае добавьте недостающие переменные из примера, для каждого секрета отдельно выполните `python3 -c 'import secrets; print(secrets.token_hex(32))'`. Существующему тому PostgreSQL нужен исходный пароль. Файл `.env` исключён из Git и контекста сборки.
+Если `.env` уже есть, пропустите первую команду и добавьте недостающие переменные из [.env.example](.env.example). При старте API выполняет `alembic upgrade head`. PostgreSQL хранит историю в томе `pgdata`. Повторно применить миграции можно командой `docker compose exec api alembic upgrade head`.
 
-Ожидаемый ответ `GET /info` с кодом `200` выглядит так.
+В [Swagger UI](http://127.0.0.1:8000/docs) передайте `API_USERNAME` и `API_PASSWORD` из `.env` в `POST /token`. Вставьте полученный `access_token` в **Authorize**. JWT действует 30 минут.
 
-```json
-{
-  "name": "Crypto Portfolio",
-  "description": "Недельный бэктест криптопортфеля на данных Binance с учётом торговых издержек.",
-  "models": ["equal", "momentum", "ridge", "knn"],
-  "metric": "annual_sharpe"
-}
-```
+### Пример эксперимента
 
-**[Swagger UI](http://127.0.0.1:8000/docs)** показывает схемы Pydantic v2 и позволяет выполнить запросы. Для входа отправьте `API_USERNAME` и `API_PASSWORD` из `.env` как поля `username` и `password` в `POST /token`. Скопируйте значение `access_token` в **Authorize**. Токен действует 30 минут. Если порт занят, измените `API_PORT` и подставьте его в адреса.
-
-### Первый эксперимент
-
-После генерации `.env` следующие команды получают JWT и запускают Ridge на 52 неделях. Для примеров ниже оставьте этот терминал открытым.
+Чтобы добавить первый эксперимент в историю, отправьте `POST /experiments`. По умолчанию расчёт охватывает последние 52 полные недели с комиссией 10 б.п. и проскальзыванием 5 б.п. на каждую сделку.
 
 ```bash
 BASE=http://127.0.0.1:8000
-TOKEN=$(python3 -c '
-import json
-from pathlib import Path
-env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines() if line.startswith(("API_USERNAME=", "API_PASSWORD=")))
-print(json.dumps({"username": env["API_USERNAME"], "password": env["API_PASSWORD"]}))
+TOKEN=$(docker compose exec -T api python -c '
+import json, os
+print(json.dumps({"username": os.environ["API_USERNAME"], "password": os.environ["API_PASSWORD"]}))
 ' | curl -fsS "$BASE/token" -H 'Content-Type: application/json' --data-binary @- \
-  | python3 -c 'import sys, json; print(json.load(sys.stdin)["access_token"])')
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
 
-RUN=$(curl -fsS "$BASE/experiments" -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"ridge","weeks":52,"fee_bps":10,"slippage_bps":5}')
-printf '%s\n' "$RUN" | python3 -c 'import sys, json; print(json.dumps(json.load(sys.stdin)["metrics"], indent=2))'
-ID=$(printf '%s\n' "$RUN" | python3 -c 'import sys, json; print(json.load(sys.stdin)["id"])')
+curl -fsS "$BASE/experiments" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"model":"ridge"}' \
+  | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["metrics"], indent=2))'
 ```
 
-Сервис отвечает `201 Created`. Для снимка в репозитории с 27.10.2025 по 26.10.2026 поле `metrics` содержит следующие значения.
+Ожидаемый результат — `201 Created` и метрики за 27.10.2025–26.10.2026.
 
 ```json
 {
@@ -83,56 +68,17 @@ ID=$(printf '%s\n' "$RUN" | python3 -c 'import sys, json; print(json.load(sys.st
 }
 ```
 
-В полном ответе также есть идентификатор `id`, параметры `config`, даты `start` и `end`, метрики равновзвешенного портфеля `benchmark` и 52 строки `weekly`. За этот период Ridge потерял 35,43%, а равновзвешенный портфель 36,81%. Просадка у Ridge была глубже.
+[Маршрут](src/api/routes.py) принимает [ExperimentInput](src/api/schemas.py) и через `Depends` получает [пользователя из JWT](src/api/auth.py) и [сессию SQLAlchemy](src/api/db.py). После [расчёта](src/api/backtest.py) ORM сохраняет параметры, метрики обеих стратегий и недельные позиции. API возвращает результат и его `id`.
 
-| Модель | Правило отбора |
+| Запрос с JWT | Результат |
 |---|---|
-| `equal` | Все доступные монеты с равными весами |
-| `momentum` | Лучшая половина по доходности за семь дней |
-| `ridge` | Лучшая половина по прогнозу Ridge, α = 10 000, доходности за 1, 7 и 28 дней |
-| `knn` | Лучшая половина по прогнозу 10 соседей, дополнительно волатильность и относительный объём |
+| `GET /experiments?model=ridge&limit=10&offset=0` | История пользователя по возрастанию `id`, фильтр применяется до пагинации |
+| `GET /experiments/{id}` | Параметры, метрики и портфель по неделям |
+| `DELETE /experiments/{id}` | Удаление своей записи, код `204` |
 
-Поле `model` обязательно. По умолчанию берём последние 52 полные недели (`weeks` от 2 до 104). Комиссия `fee_bps` равна 10, проскальзывание `slippage_bps` равно 5. Каждая ставка задаётся целым числом от 0 до 100 базисных пунктов на покупку и продажу. Один базисный пункт равен 0,01%.
+### Тесты
 
-В образ входит [снимок свечей](data/processed/binance_ohlcv.parquet) из Git. Внешние ключи и загрузка весов не нужны. При старте сервис готовит признаки. При запросе он обучает Ridge или KNN на завершившихся к первому сигналу неделях. Параметры фиксированы по чекпоинту 3. Окна длиннее 52 недель пересекаются с прежней валидацией и подходят для исследования, но не для независимой оценки выбранных параметров.
-
-### История, права и сохранность
-
-```bash
-curl -fsS "$BASE/experiments?model=ridge&limit=2&offset=0" -H "Authorization: Bearer $TOKEN"
-curl -fsS "$BASE/experiments?model=ridge&limit=2&offset=2" -H "Authorization: Bearer $TOKEN"
-curl -fsS "$BASE/experiments/$ID" -H "Authorization: Bearer $TOKEN"
-```
-
-Сервис отбирает записи пользователя и указанной модели, сортирует по возрастанию `id`, затем применяет `offset` и `limit`. По умолчанию это 0 и 20. Допустимы `offset >= 0` и `1 <= limit <= 100`. Страница без совпадений возвращает `[]`. Список содержит краткие результаты, один эксперимент включает недельные позиции.
-
-Проверка ниже удаляет только эксперимент из примера. Последовательность ожидаемых кодов — `401`, `200`, `204`, `404`.
-
-```bash
-curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$BASE/experiments/$ID"
-curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" "$BASE/experiments/$ID"
-curl -s -o /dev/null -w '%{http_code}\n' -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/experiments/$ID"
-docker compose up -d --force-recreate --wait
-curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" "$BASE/experiments/$ID"
-```
-
-Для всех маршрутов `/experiments` нужен подписанный JWT с полями `sub` и `exp`. Отсутствующий, неверный или просроченный токен даёт `401`. Чужая запись даёт `403`, отсутствующая — `404`, ошибка входных данных — `422`.
-
-### Устройство, миграции и тесты
-
-При `POST /experiments` [маршрут](src/api/routes.py) принимает [ExperimentInput](src/api/schemas.py). Через `Depends` он получает [проверенного пользователя](src/api/auth.py) и [сессию SQLAlchemy](src/api/db.py). Модуль [backtest.py](src/api/backtest.py) рассчитывает стратегию и эталон. ORM сохраняет конфигурацию и результаты в одной транзакции. Клиент получает объект `Experiment` и путь к нему в заголовке `Location`.
-
-Compose запускает PostgreSQL 16 с томом `pgdata`. После проверки готовности БД контейнер приложения под пользователем `portfolio` (UID 10001) выполняет `alembic upgrade head`, затем запускает Uvicorn. На пустой базе миграция создаёт таблицу и индекс. Начальная история пуста, её наполняют запросы из раздела «Первый эксперимент». Для повторного применения миграций и проверки схемы выполните следующие команды.
-
-```bash
-docker compose exec api alembic upgrade head
-docker compose exec api alembic check
-docker compose exec api id -u
-```
-
-Для остановки используйте `docker compose down`. Именованный том сохранится. Не добавляйте `-v`, если нужна история.
-
-Автотесты запускаются из корня с помощью uv и Python 3.13. Для проверок API используются TestClient, синтетические свечи и отдельная временная SQLite с настоящей миграцией Alembic. Рабочая БД и файл `.env` не нужны.
+Тесты API используют синтетические свечи и временную базу SQLite. Docker и `.env` не требуются.
 
 ```bash
 uv run --locked --python 3.13 python -m pytest -q

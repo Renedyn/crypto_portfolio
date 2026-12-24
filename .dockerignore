@@ -1,4 +1,3 @@
-# Only the inputs necessary to reproduce the backtest belong in the image.
 **
 !pyproject.toml
 !uv.lock

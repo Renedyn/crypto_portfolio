@@ -1,5 +1,3 @@
-"""Недельный эксперимент из ML.ipynb. Параметры выбраны на валидации в чекпоинте 3."""
-
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,7 +38,7 @@ class Market:
             signals[f"vol_{n}"] = signals["ret_1"].rolling(n).std()
         signals["volume_ratio"] = volume / volume.rolling(28).mean()
 
-        # Вход в понедельник. Последняя доступная для сигнала свеча — суббота.
+        # Для входа в понедельник используем свечи по субботу включительно.
         entries = days[(days.weekday == 0) & (days + WEEK <= days.max())]
         features = (
             pd.DataFrame(
@@ -81,7 +79,7 @@ def scores(market: Market, spec: ExperimentInput) -> pd.Series:
     if spec.model in (Model.EQUAL, Model.MOMENTUM):
         return test["ret_7"]
 
-    # Обучаемся один раз. До сигнала должны быть известны и вход, и выход.
+    # К моменту сигнала должна быть известна цена выхода из обучающей сделки.
     train = dates + WEEK <= start - DAY
     if train.sum() < 10:
         raise InsufficientHistory("Недостаточно прошлых наблюдений для обучения")
@@ -108,7 +106,7 @@ def weights(signal: pd.Series, equal: bool) -> pd.DataFrame:
 def simulate(w: pd.DataFrame, returns: pd.Series, cost: float):
     growth = w * (1 + returns.unstack("coin").reindex_like(w).fillna(0))
     factor = growth.sum(axis=1)
-    # Веса до сделки дрейфуют с ценой. В первую неделю весь капитал в USDT.
+    # До первой покупки весь капитал в USDT.
     before = growth.div(factor, axis=0).shift(1, fill_value=0)
     fee = pd.Series(0.0, index=w.index)
     for _ in range(8):

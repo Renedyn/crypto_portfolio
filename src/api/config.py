@@ -1,5 +1,3 @@
-"""Настройки API и Alembic. Значения окружения приоритетнее файла .env."""
-
 import os
 from dataclasses import dataclass, field
 from pathlib import Path

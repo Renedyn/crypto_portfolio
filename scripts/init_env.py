@@ -1,5 +1,3 @@
-"""Создать .env с разными случайными секретами для локального запуска."""
-
 from pathlib import Path
 from secrets import token_hex
 
