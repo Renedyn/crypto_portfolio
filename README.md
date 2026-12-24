@@ -22,6 +22,122 @@
 
 План может уточняться по ходу работы.
 
+## Чекпоинт 4. API экспериментов
+
+Сервис воспроизводит расчёт из [ML.ipynb](ML.ipynb) на данных Binance. Можно менять стратегию, число недель и издержки. Результат включает годовой Шарп, доходность, максимальную просадку и средний оборот. Для сравнения сервис считает те же метрики для равных весов на том же интервале. Каждую неделю он сохраняет состав портфеля, чистую доходность и стоимость вложенных в начале 100 USDT.
+
+### Запуск
+
+Из корня проекта в Bash или Zsh выполните команды ниже. Нужны Docker с Compose v2 или новее и Python 3 для генерации настроек и чтения JSON в примерах.
+
+```bash
+python3 scripts/init_env.py
+docker compose up --build -d --wait
+curl -fsS http://127.0.0.1:8000/info
+```
+
+Скрипт один раз создаёт локальный `.env` по [.env.example](.env.example). Он генерирует три независимых секрета для API, JWT и PostgreSQL. Если файл уже есть, скрипт его не меняет. В таком случае добавьте недостающие переменные из примера, для каждого секрета отдельно выполните `python3 -c 'import secrets; print(secrets.token_hex(32))'`. Существующему тому PostgreSQL нужен исходный пароль. Файл `.env` исключён из Git и контекста сборки.
+
+Ожидаемый ответ `GET /info` с кодом `200` выглядит так.
+
+```json
+{
+  "name": "Crypto Portfolio",
+  "description": "Недельный бэктест криптопортфеля на данных Binance с учётом торговых издержек.",
+  "models": ["equal", "momentum", "ridge", "knn"],
+  "metric": "annual_sharpe"
+}
+```
+
+**[Swagger UI](http://127.0.0.1:8000/docs)** показывает схемы Pydantic v2 и позволяет выполнить запросы. Для входа отправьте `API_USERNAME` и `API_PASSWORD` из `.env` как поля `username` и `password` в `POST /token`. Скопируйте значение `access_token` в **Authorize**. Токен действует 30 минут. Если порт занят, измените `API_PORT` и подставьте его в адреса.
+
+### Первый эксперимент
+
+После генерации `.env` следующие команды получают JWT и запускают Ridge на 52 неделях. Для примеров ниже оставьте этот терминал открытым.
+
+```bash
+BASE=http://127.0.0.1:8000
+TOKEN=$(python3 -c '
+import json
+from pathlib import Path
+env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines() if line.startswith(("API_USERNAME=", "API_PASSWORD=")))
+print(json.dumps({"username": env["API_USERNAME"], "password": env["API_PASSWORD"]}))
+' | curl -fsS "$BASE/token" -H 'Content-Type: application/json' --data-binary @- \
+  | python3 -c 'import sys, json; print(json.load(sys.stdin)["access_token"])')
+
+RUN=$(curl -fsS "$BASE/experiments" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ridge","weeks":52,"fee_bps":10,"slippage_bps":5}')
+printf '%s\n' "$RUN" | python3 -c 'import sys, json; print(json.dumps(json.load(sys.stdin)["metrics"], indent=2))'
+ID=$(printf '%s\n' "$RUN" | python3 -c 'import sys, json; print(json.load(sys.stdin)["id"])')
+```
+
+Сервис отвечает `201 Created`. Для снимка в репозитории с 27.10.2025 по 26.10.2026 поле `metrics` содержит следующие значения.
+
+```json
+{
+  "annual_sharpe": -0.514729,
+  "return_pct": -35.430544,
+  "max_drawdown_pct": -58.067947,
+  "mean_turnover_pct": 84.928965
+}
+```
+
+В полном ответе также есть идентификатор `id`, параметры `config`, даты `start` и `end`, метрики равновзвешенного портфеля `benchmark` и 52 строки `weekly`. За этот период Ridge потерял 35,43%, а равновзвешенный портфель 36,81%. Просадка у Ridge была глубже.
+
+| Модель | Правило отбора |
+|---|---|
+| `equal` | Все доступные монеты с равными весами |
+| `momentum` | Лучшая половина по доходности за семь дней |
+| `ridge` | Лучшая половина по прогнозу Ridge, α = 10 000, доходности за 1, 7 и 28 дней |
+| `knn` | Лучшая половина по прогнозу 10 соседей, дополнительно волатильность и относительный объём |
+
+Поле `model` обязательно. По умолчанию берём последние 52 полные недели (`weeks` от 2 до 104). Комиссия `fee_bps` равна 10, проскальзывание `slippage_bps` равно 5. Каждая ставка задаётся целым числом от 0 до 100 базисных пунктов на покупку и продажу. Один базисный пункт равен 0,01%.
+
+В образ входит [снимок свечей](data/processed/binance_ohlcv.parquet) из Git. Внешние ключи и загрузка весов не нужны. При старте сервис готовит признаки. При запросе он обучает Ridge или KNN на завершившихся к первому сигналу неделях. Параметры фиксированы по чекпоинту 3. Окна длиннее 52 недель пересекаются с прежней валидацией и подходят для исследования, но не для независимой оценки выбранных параметров.
+
+### История, права и сохранность
+
+```bash
+curl -fsS "$BASE/experiments?model=ridge&limit=2&offset=0" -H "Authorization: Bearer $TOKEN"
+curl -fsS "$BASE/experiments?model=ridge&limit=2&offset=2" -H "Authorization: Bearer $TOKEN"
+curl -fsS "$BASE/experiments/$ID" -H "Authorization: Bearer $TOKEN"
+```
+
+Сервис отбирает записи пользователя и указанной модели, сортирует по возрастанию `id`, затем применяет `offset` и `limit`. По умолчанию это 0 и 20. Допустимы `offset >= 0` и `1 <= limit <= 100`. Страница без совпадений возвращает `[]`. Список содержит краткие результаты, один эксперимент включает недельные позиции.
+
+Проверка ниже удаляет только эксперимент из примера. Последовательность ожидаемых кодов — `401`, `200`, `204`, `404`.
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$BASE/experiments/$ID"
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" "$BASE/experiments/$ID"
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/experiments/$ID"
+docker compose up -d --force-recreate --wait
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" "$BASE/experiments/$ID"
+```
+
+Для всех маршрутов `/experiments` нужен подписанный JWT с полями `sub` и `exp`. Отсутствующий, неверный или просроченный токен даёт `401`. Чужая запись даёт `403`, отсутствующая — `404`, ошибка входных данных — `422`.
+
+### Устройство, миграции и тесты
+
+При `POST /experiments` [маршрут](src/api/routes.py) принимает [ExperimentInput](src/api/schemas.py). Через `Depends` он получает [проверенного пользователя](src/api/auth.py) и [сессию SQLAlchemy](src/api/db.py). Модуль [backtest.py](src/api/backtest.py) рассчитывает стратегию и эталон. ORM сохраняет конфигурацию и результаты в одной транзакции. Клиент получает объект `Experiment` и путь к нему в заголовке `Location`.
+
+Compose запускает PostgreSQL 16 с томом `pgdata`. После проверки готовности БД контейнер приложения под пользователем `portfolio` (UID 10001) выполняет `alembic upgrade head`, затем запускает Uvicorn. На пустой базе миграция создаёт таблицу и индекс. Начальная история пуста, её наполняют запросы из раздела «Первый эксперимент». Для повторного применения миграций и проверки схемы выполните следующие команды.
+
+```bash
+docker compose exec api alembic upgrade head
+docker compose exec api alembic check
+docker compose exec api id -u
+```
+
+Для остановки используйте `docker compose down`. Именованный том сохранится. Не добавляйте `-v`, если нужна история.
+
+Автотесты запускаются из корня с помощью uv и Python 3.13. Для проверок API используются TestClient, синтетические свечи и отдельная временная SQLite с настоящей миграцией Alembic. Рабочая БД и файл `.env` не нужны.
+
+```bash
+uv run --locked --python 3.13 python -m pytest -q
+```
+
 ## Данные
 
 Общие соглашения: индекс `date` — календарная дата в UTC, столбцы в таблицах «даты × монеты» называются тикерами (`BTC`, `ETH`, …); итоговые таблицы — в Parquet. Для криптовалют строка D содержит значения на конец дня D, а дата записана как D 00:00 UTC — начало соответствующей свечи Binance. Это метка периода, а не время доступности данных. Правила выравнивания и публикации каждого источника описаны ниже; у традиционных рынков сохраняется дата торгового дня биржи. Код загрузки лежит в `src/data/`, сырые данные — в `data/raw/<источник>/`, итоговые — в `data/processed/`.

@@ -6,3 +6,7 @@ __pycache__/
 .DS_Store
 .ipynb_checkpoints/
 !.env.example
+
+.pytest_cache/
+.ruff_cache/
+portfolio.db*
