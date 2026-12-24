@@ -22,6 +22,68 @@
 
 План может уточняться по ходу работы.
 
+## Чекпоинт 4. API бэктестов
+
+Сервис сравнивает Ridge, KNN и momentum с равновзвешенным портфелем по методике [ML.ipynb](ML.ipynb). В образ входят [дневные свечи Binance](data/processed/binance_ohlcv.parquet). Ridge и KNN обучаются при запросе на данных до начала эксперимента. Скачивать веса не нужно.
+
+### Запуск
+
+Для запуска из корня проекта нужны Python 3 и Docker Compose.
+
+```bash
+python3 scripts/init_env.py
+docker compose up --build -d --wait
+curl -fsS http://127.0.0.1:8000/info
+```
+
+Если `.env` уже есть, пропустите первую команду и добавьте недостающие переменные из [.env.example](.env.example). При старте API выполняет `alembic upgrade head`. PostgreSQL хранит историю в томе `pgdata`. Повторно применить миграции можно командой `docker compose exec api alembic upgrade head`.
+
+В [Swagger UI](http://127.0.0.1:8000/docs) передайте `API_USERNAME` и `API_PASSWORD` из `.env` в `POST /token`. Вставьте полученный `access_token` в **Authorize**. JWT действует 30 минут.
+
+### Пример эксперимента
+
+Чтобы добавить первый эксперимент в историю, отправьте `POST /experiments`. По умолчанию расчёт охватывает последние 52 полные недели с комиссией 10 б.п. и проскальзыванием 5 б.п. на каждую сделку.
+
+```bash
+BASE=http://127.0.0.1:8000
+TOKEN=$(docker compose exec -T api python -c '
+import json, os
+print(json.dumps({"username": os.environ["API_USERNAME"], "password": os.environ["API_PASSWORD"]}))
+' | curl -fsS "$BASE/token" -H 'Content-Type: application/json' --data-binary @- \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+
+curl -fsS "$BASE/experiments" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"model":"ridge"}' \
+  | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["metrics"], indent=2))'
+```
+
+Ожидаемый результат — `201 Created` и метрики за 27.10.2025–26.10.2026.
+
+```json
+{
+  "annual_sharpe": -0.514729,
+  "return_pct": -35.430544,
+  "max_drawdown_pct": -58.067947,
+  "mean_turnover_pct": 84.928965
+}
+```
+
+[Маршрут](src/api/routes.py) принимает [ExperimentInput](src/api/schemas.py) и через `Depends` получает [пользователя из JWT](src/api/auth.py) и [сессию SQLAlchemy](src/api/db.py). После [расчёта](src/api/backtest.py) ORM сохраняет параметры, метрики обеих стратегий и недельные позиции. API возвращает результат и его `id`.
+
+| Запрос с JWT | Результат |
+|---|---|
+| `GET /experiments?model=ridge&limit=10&offset=0` | История пользователя по возрастанию `id`, фильтр применяется до пагинации |
+| `GET /experiments/{id}` | Параметры, метрики и портфель по неделям |
+| `DELETE /experiments/{id}` | Удаление своей записи, код `204` |
+
+### Тесты
+
+Тесты API используют синтетические свечи и временную базу SQLite. Docker и `.env` не требуются.
+
+```bash
+uv run --locked --python 3.13 python -m pytest -q
+```
+
 ## Данные
 
 Общие соглашения: индекс `date` — календарная дата в UTC, столбцы в таблицах «даты × монеты» называются тикерами (`BTC`, `ETH`, …); итоговые таблицы — в Parquet. Для криптовалют строка D содержит значения на конец дня D, а дата записана как D 00:00 UTC — начало соответствующей свечи Binance. Это метка периода, а не время доступности данных. Правила выравнивания и публикации каждого источника описаны ниже; у традиционных рынков сохраняется дата торгового дня биржи. Код загрузки лежит в `src/data/`, сырые данные — в `data/raw/<источник>/`, итоговые — в `data/processed/`.
